@@ -115,6 +115,8 @@ final class CursorCore: @unchecked Sendable {
     private var needsReconnect = false
     private var lastWarp: UInt64 = 0
     private var timerRunning = false
+    /// When the queue last tried to create the tap on its own (uptime, nanoseconds). Queue only.
+    private var lastTapAttempt: UInt64 = 0
     private var buttonUpTicks = 0
 
     init(backend: CursorBackend, limits: Limits = Limits()) {
@@ -142,7 +144,16 @@ final class CursorCore: @unchecked Sendable {
     }
 
     func activate() {
-        queue.async { self.installTapOnQueue() }
+        queue.async {
+            // The app calls this when the permission has just been granted. A tap left over from before the
+            // permission was taken away may no longer deliver events, so start again with a new one, unless
+            // the old one is in use at this moment.
+            let inUse: Bool = self.lock.withLock {
+                self.frozen || self.clickHoldExpiry != 0 || self.swallowedDown || self.probing
+            }
+            if !inUse, self.lock.withLock({ self.tapPort }) != nil { self.removeTapOnQueue() }
+            self.installTapOnQueue()
+        }
     }
 
     private func installTapOnQueue() {
@@ -466,18 +477,40 @@ final class CursorCore: @unchecked Sendable {
             let wantTap = frozen || clickHoldExpiry != 0 || swallowedDown || probing
             return (wantTap, wantTap || armed, tapPort, tapEnabled)
         }
-        if let port = view.port {
-            if view.wantTap, !view.enabled {
+        var port = view.port
+        if port == nil, view.wantTap, now &- lastTapAttempt > 1_000_000_000 {
+            // A tap is wanted and there is none: creating it failed earlier, or the permission was taken
+            // away and given back without `activate()` being called. Try again, at most once a second.
+            // (`installTapOnQueue` ends by calling this function again; the time stamp stops a loop.)
+            lastTapAttempt = now
+            if AXIsProcessTrusted() {
+                installTapOnQueue()
+                port = lock.withLock { tapPort }
+            }
+        }
+        if let port {
+            // Ask the system rather than trusting the cached flag: the tap's own thread also switches it
+            // on (after the system disabled it), and that can cross with a switch-off made here.
+            let isOn = CGEvent.tapIsEnabled(tap: port)
+            if view.wantTap, !isOn {
                 if AXIsProcessTrusted(), CFMachPortIsValid(port) {
                     CGEvent.tapEnable(tap: port, enable: true)
-                    lock.withLock { tapEnabled = true }
+                    if CGEvent.tapIsEnabled(tap: port) {
+                        lock.withLock { tapEnabled = true }
+                    } else {
+                        // It would not switch on: a tap left over from before the permission changed.
+                        removeTapOnQueue()
+                    }
                 } else {
-                    // The permission was taken away. Drop the tap; `activate()` makes a new one.
+                    // The permission was taken away. Drop the tap; a new one is made when it is wanted
+                    // again and the permission is back.
                     removeTapOnQueue()
                 }
-            } else if !view.wantTap, view.enabled {
+            } else if !view.wantTap, isOn {
                 CGEvent.tapEnable(tap: port, enable: false)
                 lock.withLock { tapEnabled = false }
+            } else if view.enabled != isOn {
+                lock.withLock { tapEnabled = isOn }
             }
         }
         guard view.busy != timerRunning else { return }

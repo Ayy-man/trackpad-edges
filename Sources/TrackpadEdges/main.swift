@@ -13,6 +13,13 @@ if CommandLine.arguments.contains("--diagnose") {
     exit(runDiagnostics(arguments: CommandLine.arguments))
 }
 
+// Everything past this point talks to the window server. A shell without access to it (a sandboxed
+// terminal, an ssh session with nobody logged in) would hang inside those calls, so stop here instead.
+guard CGSessionCopyCurrentDictionary() != nil else {
+    FileHandle.standardError.write(Data("Trackpad Edges needs a logged-in desktop session; this shell has no access to one.\n".utf8))
+    exit(2)
+}
+
 if CommandLine.arguments.contains("--selftest") {
     SelfTest.run(arguments: CommandLine.arguments)
 }

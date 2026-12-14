@@ -26,6 +26,8 @@ The app is signed ad hoc (there is no developer certificate involved), which is 
 
 The app asks for **Accessibility** (System Settings > Privacy & Security > Accessibility). It uses it for three things: keeping the cursor still while you slide, holding back the click a corner tap would otherwise make, and sending the play/pause, next and previous keys.
 
+The click hold only applies when "Tap to click" is on in System Settings. With it off, every click is a real press of the trackpad, so the app never holds one back, and a press in a corner is treated as a click and not as a tap.
+
 Without it the app still works in a reduced way. Volume, brightness and mute still change, but apps see the cursor move during a slide, a corner tap also clicks if tap to click is on, and the media keys are not sent. The menu shows "Accessibility permission needed" with a "Grant…" item until it is granted; the app notices within a couple of seconds, with no restart.
 
 ## Settings
@@ -54,14 +56,18 @@ tccutil reset Accessibility local.trackpad-edges
 
 ## Known limits
 
-- **Rebuilding means granting Accessibility again.** An ad hoc signature changes with every build, so macOS treats a rebuilt app as a new one even though the switch still looks on. If the menu says the permission is needed after an update, run `tccutil reset Accessibility local.trackpad-edges`, then choose "Grant…" and switch it on again.
+- **Rebuilding means granting Accessibility again.** An ad hoc signature changes with every build, so macOS treats a rebuilt app as a new one even though the switch still looks on. `scripts/build-app.sh --install` clears the old entry when it replaces an installed copy, and the app opens its settings window at the next launch to say the permission is missing; choose "Open System Settings…" there and switch it on again.
 - **It relies on private macOS frameworks** for the trackpad's raw touches and for brightness. A macOS update can break either. `TrackpadEdges --diagnose` reports what still works.
 - **Brightness is the built-in display's.** With the lid closed it falls back to the first display macOS lets it control, and many external monitors offer none; the pill then says "No brightness control".
 - **Some outputs have no volume control** (HDMI, some USB audio). The pill says "No volume control" instead of pretending.
-- **A slide must start in the edge strip, with one finger.** A touch that starts elsewhere and drifts to the edge does nothing, on purpose.
+- **A slide must start in the edge strip, with one finger.** A touch that starts elsewhere and drifts to the edge does nothing, on purpose. A touch that starts in the strip and heads sideways is left alone as a pointer move, and a slide ends if the finger travels more than 20 mm in from where it landed.
+- **Touches are ignored while you type or press.** A touch that lands, starts sliding or finishes a tap within 0.4 s of a key press is ignored (a palm brushing the pad), and so is a slide that starts with the trackpad button held down (selecting text along the edge). Very large contacts are treated as a palm. The palm size cutoff has not been measured against real palms; it is `maxFingerSize` in `Sources/EdgeCore/Tuning.swift`.
+- **The last 24 ms of a slide are dropped**, so the fingertip peeling off the glass does not nudge the level as you let go.
+- **With tap to click on, a real press in a corner that has an action can be lost**: the app cannot tell it from the click a tap makes until the finger lifts.
+- **A Magic Trackpad used next to the built-in one is measured with the built-in one's size**, so its edge strips and corners come out a little larger.
 - **Double tap corners let the first tap through.** The first tap of a pair still clicks if tap to click is on; only the second is held back.
 - **The media keys go wherever macOS sends them**, the same as the keyboard's keys.
-- **The build is for this Mac's processor only**, and the level pill always appears on the built-in display when it is in use.
+- **The build is for this Mac's processor only.** The brightness pill appears on the display whose brightness is changing; the other pills appear on the screen you are working on.
 
 ## For development
 

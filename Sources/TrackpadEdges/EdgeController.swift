@@ -44,6 +44,8 @@ final class EdgeController {
     private var restartWork: DispatchWorkItem?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var started = false
+    /// False while another user has the screen (fast user switching). The touch source is stopped then.
+    private var sessionActive = true
     /// Held while running. A menu bar app with no window is a candidate for App Nap, which delays timers
     /// by seconds; the level hop and the pill's fade both rely on short ones. This does not keep the Mac awake.
     private var activity: NSObjectProtocol?
@@ -150,13 +152,12 @@ final class EdgeController {
         isTrusted = services.cursor.isTrusted
         if isTrusted {
             services.cursor.activate()
-        } else {
-            if promptForAccessibility && !store.askedForAccessibility {
-                store.askedForAccessibility = true
-                services.cursor.requestTrust()
-            }
-            startTrustPolling()
+        } else if promptForAccessibility && !store.askedForAccessibility {
+            store.askedForAccessibility = true
+            services.cursor.requestTrust()
         }
+        // Keep watching for as long as the app runs: the permission can be taken away and given back.
+        startTrustPolling()
         if isTrusted { store.hadAccessibility = true }
 
         // The user can change "Tap to click" at any time; a cheap read now and then keeps up with it.
@@ -169,6 +170,16 @@ final class EdgeController {
         observers.append((workspace, workspace.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.resync()
+        }))
+        // Fast user switching: the trackpad's raw frames reach every logged-in user's copy of the app,
+        // so a copy whose user is switched out must stop listening or it would act on someone else's touches.
+        observers.append((workspace, workspace.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.sessionChanged(active: false)
+        }))
+        observers.append((workspace, workspace.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.sessionChanged(active: true)
         }))
         let center = NotificationCenter.default
         observers.append((center, center.addObserver(
@@ -234,8 +245,9 @@ final class EdgeController {
         resetGesture()
         // These notifications arrive in bursts; one restart shortly after the last one is enough.
         restartWork?.cancel()
+        guard sessionActive else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.started else { return }
+            guard let self, self.started, self.sessionActive else { return }
             self.services.touch.restart()
             self.resetGesture()
             self.refreshSurface()
@@ -243,6 +255,22 @@ final class EdgeController {
         }
         restartWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func sessionChanged(active: Bool) {
+        precondition(Thread.isMainThread)
+        guard started, active != sessionActive else { return }
+        sessionActive = active
+        if active {
+            resync()
+        } else {
+            restartWork?.cancel(); restartWork = nil
+            touchRetryTimer?.invalidate(); touchRetryTimer = nil
+            resetGesture()
+            services.touch.stop()
+            resetGesture()
+            pill.hideNow()
+        }
     }
 
     private func resetGesture() {
@@ -273,9 +301,13 @@ final class EdgeController {
 
     /// A trackpad can be missing at login or arrive later (a Magic Trackpad). Keep looking until one streams.
     private func startTouchRetryIfNeeded() {
-        guard touchRetryTimer == nil, !services.touch.isRunning else { return }
+        guard sessionActive, touchRetryTimer == nil, !services.touch.isRunning else { return }
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] timer in
-            guard let self, self.started else { timer.invalidate(); return }
+            guard let self, self.started, self.sessionActive else {
+                timer.invalidate()
+                self?.touchRetryTimer = nil
+                return
+            }
             if !self.services.touch.isRunning { self.services.touch.restart() }
             if self.services.touch.isRunning {
                 timer.invalidate()
@@ -296,11 +328,8 @@ final class EdgeController {
         guard now != isTrusted else { return }
         isTrusted = now
         if now {
-            trustTimer?.invalidate(); trustTimer = nil
             services.cursor.activate()
             store.hadAccessibility = true
-        } else {
-            startTrustPolling()
         }
         onStatusChanged?()
     }
@@ -313,12 +342,12 @@ final class EdgeController {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
-        if !isTrusted { startTrustPolling() }
     }
 
     private func startTrustPolling() {
         guard trustTimer == nil else { return }
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refreshTrust() }
+        timer.tolerance = 1
         RunLoop.main.add(timer, forMode: .common)
         trustTimer = timer
     }
