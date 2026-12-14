@@ -33,14 +33,22 @@ public protocol VolumeControlling: AnyObject {
     @discardableResult func setMuted(_ muted: Bool) -> Bool?
 }
 
-/// The built-in display's brightness. All calls on the main thread.
+/// One display's brightness: the built-in display until `aim(at:)` picks another. All calls on the main thread.
 public protocol BrightnessControlling: AnyObject {
-    /// 0...1, or nil if no display with controllable brightness is attached (lid closed on an external monitor).
+    /// 0...1, or nil if the display aimed at has no brightness the software can change.
     var brightness: Double? { get }
     /// Clamps to 0...1. Returns the value now in effect, or nil if it could not be set.
     @discardableResult func setBrightness(_ value: Double) -> Double?
     /// The display being controlled, so the level pill can appear on it.
     var displayID: CGDirectDisplayID? { get }
+    /// Picks the display the calls above act on: the one that contains `point` (global display coordinates
+    /// with the origin at the top left, as a `CGEvent` location), or the built-in display for nil. It stays
+    /// picked until the next call. The first call also starts the search for external monitors.
+    func aim(at point: CGPoint?)
+}
+
+public extension BrightnessControlling {
+    func aim(at point: CGPoint?) {}
 }
 
 public enum MediaKey: Sendable { case playPause, nextTrack, previousTrack }

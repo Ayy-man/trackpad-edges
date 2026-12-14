@@ -3,11 +3,13 @@
 A small menu bar app for MacBook trackpads (and the Magic Trackpad).
 
 - Slide one finger along the **right edge** to change the volume.
-- Slide one finger along the **left edge** to change the display brightness.
+- Slide one finger along the **left edge** to change the brightness of the display the pointer is on.
 - Tap the **top right corner** to mute or unmute. Double tap the **top left corner** to play or pause.
 - A small pill at the top of the screen shows the level while it changes.
 
 A Magic Trackpad works alongside the built-in trackpad. Each one is measured with its own size, so a corner is the same 14 mm square on both, and the settings window's picture takes the shape of whichever you touched last.
+
+Brightness follows the pointer: on the Mac's own screen it changes that screen, and on an external monitor it changes that monitor, over the control channel the display cable carries (DDC/CI). A monitor that answers is read before each slide, so its own buttons and other apps stay in step. A monitor that takes commands but never answers is set from the level this app last gave it, starting at one half. If a slide changes nothing on a monitor, switch DDC/CI on in the monitor's own menu.
 
 While you slide, the cursor stays where it was. Which edge and corner does what, how wide the edges are and how far you slide for the full range are all settings.
 
@@ -58,6 +60,7 @@ tccutil reset Accessibility local.trackpad-edges
 
 ## Known limits
 
+- **External monitors are only reached on Apple silicon, over a direct cable or a dock that passes DDC/CI through.** Monitors behind DisplayLink adapters, and some HDMI ports and hubs, show "No brightness control" instead. Two identical monitors with the same serial number cannot be told apart and may be swapped.
 - **Rebuilding means granting Accessibility again.** An ad hoc signature changes with every build, so macOS treats a rebuilt app as a new one even though the switch still looks on. `scripts/build-app.sh --install` clears the old entry when it replaces an installed copy, and the app opens its settings window at the next launch to say the permission is missing; choose "Open System Settings…" there and switch it on again.
 - **It relies on private macOS frameworks** for the trackpad's raw touches and for brightness. A macOS update can break either. `TrackpadEdges --diagnose` reports what still works.
 - **Brightness is the built-in display's.** With the lid closed it falls back to the first display macOS lets it control, and many external monitors offer none; the pill then says "No brightness control".

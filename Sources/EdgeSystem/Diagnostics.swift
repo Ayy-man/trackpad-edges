@@ -227,6 +227,7 @@ private final class DiagnosticRun {
         checkTrackpads()
         checkVolume()
         checkBrightness()
+        checkMonitors()
         checkAccessibilityAndTap()
         if pressMediaKey { checkMediaKey() } else { section("Media keys"); note("not run (pass --media to press play/pause twice)") }
         if freezeCursor { checkCursorFreeze() } else { section("Cursor freeze"); note("not run (pass --cursor to freeze the cursor for a second)") }
@@ -536,6 +537,129 @@ private final class DiagnosticRun {
                   else: String(format: "NOT restored: %.6f before, %.6f after", original, after))
         } else {
             bad("could not read the brightness after restoring it")
+        }
+    }
+
+    // MARK: External monitors
+
+    private func checkMonitors() {
+        section("External monitors")
+
+        // The bytes, against what two real monitors accepted and sent back.
+        check(DDCPacket.getRequest(code: 0x10) == [0x82, 0x01, 0x10, 0xAC]
+                && DDCPacket.getRequest(code: 0x10, standardChecksum: false) == [0x82, 0x01, 0x10, 0xFD]
+                && DDCPacket.setRequest(code: 0x10, value: 26) == [0x84, 0x03, 0x10, 0x00, 0x1A, 0xB2],
+              "the brightness requests are built byte for byte as the ones a real monitor accepted")
+        let captured: [UInt8] = [0x6E, 0x00, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x19, 0xD9]
+        var withLength = captured; withLength[1] = 0x88
+        var damaged = captured; damaged[9] = 0x1A
+        var unsupported = captured; unsupported[3] = 0x01; unsupported[10] ^= 0x01
+        let first = DDCPacket.parseGetReply(captured, code: 0x10)
+        let second = DDCPacket.parseGetReply([0x6E, 0x51, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x32, 0xF2], code: 0x10)
+        let third = DDCPacket.parseGetReply(withLength, code: 0x10)
+        check(first?.current == 25 && first?.maximum == 100 && second?.current == 50 && second?.maximum == 100
+                && third?.current == 25,
+              "a real monitor's answers read as 25 of 100 and 50 of 100")
+        check(DDCPacket.parseGetReply(damaged, code: 0x10) == nil
+                && DDCPacket.parseGetReply(unsupported, code: 0x10) == nil
+                && DDCPacket.parseGetReply(captured, code: 0x12) == nil
+                && DDCPacket.parseGetReply([UInt8](repeating: 0, count: 11), code: 0x10) == nil
+                && DDCPacket.parseGetReply([0x6E, 0x00], code: 0x10) == nil,
+              "a damaged, refused, mismatched, empty or short answer is not believed")
+        let identity = DDCPacket.identity(fromEDID: [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x30, 0xAE, 0xB4, 0x67, 0x37, 0x4B, 0x4B, 0x4D])
+        check(identity == MonitorIdentity(vendor: 12462, product: 26548, serial: 1296780087)
+                && DDCPacket.identity(fromEDID: [UInt8](repeating: 0, count: 16)) == nil,
+              "a monitor's maker, model and serial are read from its EDID as CoreGraphics reports them")
+
+        let candidates = DDCMonitors.candidates()
+        guard !candidates.isEmpty else {
+            note("no external monitor attached that needs its own control channel")
+            return
+        }
+        guard AVServiceAPI.shared != nil else {
+            bad("IOKit's monitor channel calls are missing; external monitors cannot be dimmed")
+            return
+        }
+        // Through the same object the app uses, aimed at the middle of each monitor in turn.
+        let live = LiveBrightness()
+        live.aim(at: nil)
+        let monitors = DDCMonitors.shared.discoverNow()
+        defer { live.aim(at: nil) }
+        for display in candidates {
+            let who = MonitorIdentity(display: display)
+            let name = "display \(display) (maker \(who.vendor), model \(who.product))"
+            let bounds = CGDisplayBounds(display)
+            live.aim(at: CGPoint(x: bounds.midX, y: bounds.midY))
+            guard CGDisplayIsInMirrorSet(display) == 0 else {
+                note("\(name): mirrored, left alone")
+                continue
+            }
+            check(live.displayID == display, "\(name): a pointer in its middle aims the brightness at it",
+                  else: "\(name): a pointer in its middle aimed at display \(live.displayID.map { "\($0)" } ?? "none")")
+            guard let monitor = monitors.first(where: { $0.displayID == display }) else {
+                check(live.brightness == nil, "\(name): reports no brightness control, as it has no channel")
+                unchecked("\(name): no control channel found, so its brightness cannot be changed from here")
+                continue
+            }
+            monitor.waitUntilIdle()
+            switch monitor.state.answering {
+            case .unknown:
+                bad("\(name): was never asked for its brightness")
+            case .no:
+                let level = monitor.brightness.map { String(format: "%.0f%%", $0 * 100) } ?? "unknown"
+                unchecked("\(name): takes commands but does not answer, so it is set from a remembered level (now \(level)) and this check does not write to it. If a slide changes nothing, switch DDC/CI on in the monitor's own menu")
+            case .yes:
+                guard let before = monitor.readNow() else {
+                    bad("\(name): answered once and then not again")
+                    continue
+                }
+                ok("\(name): brightness reads \(before.current) of \(before.maximum)")
+                let step = before.current < before.maximum ? before.current + 1 : before.current - 1
+                let scale = Double(before.maximum)
+                check(live.brightness.map { abs($0 - Double(before.current) / scale) < 0.0001 } ?? false,
+                      "\(name): the app sees the same level",
+                      else: "\(name): the app sees \(live.brightness.map { "\($0)" } ?? "nothing")")
+                var returned: Double?
+                let change = PendingRestores.shared.change({
+                    returned = live.setBrightness(Double(step) / scale)
+                    monitor.waitUntilIdle()
+                }, undo: {
+                    monitor.set(Double(before.current) / scale)
+                    monitor.waitUntilIdle()
+                })
+                guard let change else { continue }
+                Thread.sleep(forTimeInterval: 0.15)
+                let nudged = monitor.readNow()
+                PendingRestores.shared.undo(change)
+                Thread.sleep(forTimeInterval: 0.15)
+                let after = monitor.readNow()
+                check(returned != nil, "\(name): the app's set call was taken", else: "\(name): the app's set call returned nil")
+                check(nudged?.current == step, "\(name): set \(step), read back \(nudged.map { "\($0.current)" } ?? "nothing")",
+                      else: "\(name): asked for \(step) but read back \(nudged.map { "\($0.current)" } ?? "nothing")")
+                check(after?.current == before.current, "\(name): restored to \(before.current)",
+                      else: "\(name): NOT restored: \(before.current) before, \(after.map { "\($0.current)" } ?? "unreadable") after")
+
+                // A slide: far more levels a second than a monitor takes. Up eight steps and back in 0.6 s.
+                let swing = before.current + 8 <= before.maximum ? 8 : -8
+                let burst = PendingRestores.shared.change({
+                    for index in 0...60 {
+                        let offset = Double(swing) * (1 - abs(Double(index) - 30) / 30)
+                        live.setBrightness((Double(before.current) + offset) / scale)
+                        Thread.sleep(forTimeInterval: 0.01)
+                    }
+                    monitor.waitUntilIdle()
+                }, undo: {
+                    monitor.set(Double(before.current) / scale)
+                    monitor.waitUntilIdle()
+                })
+                guard let burst else { continue }
+                Thread.sleep(forTimeInterval: 0.15)
+                let settledAt = monitor.readNow()
+                PendingRestores.shared.undo(burst)
+                check(settledAt?.current == before.current && live.brightness.map { abs($0 - Double(before.current) / scale) < 0.0001 } ?? false,
+                      "\(name): after 61 levels in 0.6 s it rests on the last one asked for (\(before.current))",
+                      else: "\(name): after a burst of levels it reads \(settledAt.map { "\($0.current)" } ?? "nothing"), not \(before.current)")
+            }
         }
     }
 

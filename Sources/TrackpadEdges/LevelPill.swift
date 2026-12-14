@@ -78,6 +78,8 @@ final class LevelPill {
     private var fadeTimer: Timer?
     private var placedSize = NSSize.zero
     private var placedForBrightness = false
+    /// The display the brightness pill was last placed on, so it moves when another display is aimed at.
+    private var placedDisplay: CGDirectDisplayID?
 
     private static let fadeIn: TimeInterval = 0.12
     private static let fadeOut: TimeInterval = 0.25
@@ -92,10 +94,12 @@ final class LevelPill {
         // Screens come and go, so the pill is placed again each time it appears or changes shape.
         var forBrightness = false
         if case .brightness = content { forBrightness = true }
-        if phase != .visible || size != placedSize || forBrightness != placedForBrightness {
+        let display = forBrightness ? displayProvider() : nil
+        if phase != .visible || size != placedSize || forBrightness != placedForBrightness || display != placedDisplay {
             place(panel, size: size, onBrightnessDisplay: forBrightness)
             placedSize = size
             placedForBrightness = forBrightness
+            placedDisplay = display
         }
 
         switch phase {

@@ -35,6 +35,9 @@ final class EdgeController {
     var onPreviewFrame: ((TouchFrame) -> Void)?
     /// Self-test only: a line per gesture event and per level set. Set before `start()`, never after.
     var trace: ((String) -> Void)?
+    /// A brightness slide changes the display the pointer is on. Off (the self-test), always the built-in
+    /// one. Set before `start()`.
+    var brightnessFollowsPointer = true
 
     private let store: SettingsStore
     private var slides: [Edge: SlideState] = [:]
@@ -100,6 +103,8 @@ final class EdgeController {
     /// What the main thread does for a gesture event. A slide's action travels with it, so a settings
     /// change that lands between the frame and the drain cannot relabel it.
     private enum MainWork {
+        /// A finger landed on an edge that changes the brightness: time to find out which display.
+        case brightnessEdgeTouched
         case slideBegan(Edge, EdgeAction)
         case slideChanged(Edge, delta: Double)
         case slideEnded(Edge)
@@ -146,6 +151,8 @@ final class EdgeController {
             options: .userInitiatedAllowingIdleSystemSleep, reason: "Responding to trackpad gestures")
 
         refreshTapToClick()
+        // The first call starts the search for external monitors, so they are known before the first slide.
+        services.brightness.aim(at: nil)
         services.touch.onFrame = { [weak self] frame in self?.handleFrame(frame) }
         services.touch.start()
         refreshSurface()
@@ -489,11 +496,15 @@ final class EdgeController {
         for event in events {
             trace?("event  " + String(describing: event).replacingOccurrences(of: "EdgeCore.", with: ""))
             switch event {
-            case .edgeTouchBegan:
+            case .edgeTouchBegan(let edge):
                 // A new touch: decide afresh whether it is one to ignore. (If a corner sequence opens on
                 // this same landing it comes next in the batch and reaches the same answer.)
                 ignoreTouch = Self.typedJustNow()
-                if !ignoreTouch { services.cursor.noteAnchor() }
+                if !ignoreTouch {
+                    services.cursor.noteAnchor()
+                    // A monitor is asked for its level now, so the answer is in before the slide starts.
+                    if recognizer.settings.action(for: edge) == .brightness { queue.append(.brightnessEdgeTouched) }
+                }
             case .edgeTouchCancelled:
                 // Always safe; `frozen` is cleared with it so a slide still running on the other edge
                 // is frozen again on its next frame.
@@ -609,11 +620,18 @@ final class EdgeController {
 
     private func perform(_ work: MainWork) {
         switch work {
+        case .brightnessEdgeTouched: aimBrightness()
         case .slideBegan(let edge, let action): beginSlide(edge, action)
         case .slideChanged(let edge, let delta): changeSlide(edge, delta)
         case .slideEnded(let edge): slides[edge] = nil
         case .cornerTapped(_, let action): cornerTapped(action)
         }
+    }
+
+    /// Points the brightness service at the display the pointer is on. The cursor is held still for the
+    /// length of a slide, so the display chosen at its start is the one for all of it.
+    private func aimBrightness() {
+        services.brightness.aim(at: brightnessFollowsPointer ? CGEvent(source: nil)?.location : nil)
     }
 
     private func beginSlide(_ edge: Edge, _ action: EdgeAction) {
@@ -631,6 +649,7 @@ final class EdgeController {
                 showPill(Self.noVolume)
             }
         case .brightness:
+            aimBrightness()
             if let level = services.brightness.brightness {
                 state.level = min(max(level, 0), 1)
                 state.lastReported = level

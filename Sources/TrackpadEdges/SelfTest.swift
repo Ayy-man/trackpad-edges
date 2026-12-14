@@ -107,6 +107,9 @@ final class SelfTest {
         settings.hapticFeedback = true
         controller.update(settings)
         controller.trace = { line in print("    " + line) }
+        // Always the built-in display, wherever the pointer is: its level can be read back and restored
+        // exactly, which a monitor that never answers cannot promise.
+        controller.brightnessFollowsPointer = false
         if hold > 0 { controller.pill.minimumLinger = hold + 0.5 }
 
         originalVolume = services.volume.volume
