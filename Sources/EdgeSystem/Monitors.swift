@@ -123,8 +123,10 @@ final class DDCMonitor: @unchecked Sendable {
     private var lastSent: Int?
     private var lastExchange: UInt64 = 0
 
-    /// Levels closer together than this are not worth another command.
-    private static let pauseAfterWrite: useconds_t = 15_000
+    /// After each command, before the next. Monitors drop commands that come faster than they apply them.
+    private static let pauseAfterWrite: useconds_t = 30_000
+    /// How long a monitor is given to finish before the last level is repeated and checked.
+    private static let settleTime: useconds_t = 80_000
     private static let refreshAfterQuiet: UInt64 = 1_500_000_000
     /// A read that takes this long was a monitor that does not answer, not a garbled answer.
     private static let silenceNanos: UInt64 = 1_000_000_000
@@ -203,15 +205,7 @@ final class DDCMonitor: @unchecked Sendable {
 
     private func probe() {
         let stamp = lock.withLock { sets }
-        let started = uptimeNanos()
-        var reading = read(standardChecksum: true)
-        if reading == nil, nanosBetween(started, uptimeNanos()) < DDCMonitor.silenceNanos {
-            // It answered with something unreadable. A few more goes, in both forms of the request.
-            for attempt in 0..<3 where reading == nil {
-                usleep(20_000)
-                reading = read(standardChecksum: attempt % 2 == 1)
-            }
-        }
+        let reading = read()
         lock.withLock {
             answering = reading == nil ? .no : .yes
             guard let reading else { return }
@@ -223,7 +217,21 @@ final class DDCMonitor: @unchecked Sendable {
         }
     }
 
-    private func read(standardChecksum: Bool = true) -> (current: Int, maximum: Int)? {
+    /// Asks up to four times. Monitors garble the odd answer, more so when another program is talking to
+    /// them at the same moment. A monitor that says nothing at all is not asked again: each silence costs
+    /// seconds.
+    private func read() -> (current: Int, maximum: Int)? {
+        let started = uptimeNanos()
+        var reading = readOnce(standardChecksum: true)
+        for attempt in 0..<3 where reading == nil {
+            guard nanosBetween(started, uptimeNanos()) < DDCMonitor.silenceNanos else { break }
+            usleep(20_000)
+            reading = readOnce(standardChecksum: attempt % 2 == 1)
+        }
+        return reading
+    }
+
+    private func readOnce(standardChecksum: Bool) -> (current: Int, maximum: Int)? {
         guard let api = AVServiceAPI.shared else { return nil }
         var request = DDCPacket.getRequest(code: DDCPacket.brightness, standardChecksum: standardChecksum)
         var sent = false
@@ -251,29 +259,59 @@ final class DDCMonitor: @unchecked Sendable {
         return sent
     }
 
+    /// Sends levels until none is waiting, then makes sure the last one took. A monitor that is still
+    /// busy with one command drops the next, so the end of a fast slide could be left a few steps short:
+    /// seen on a real monitor, which rested on 97 after being sent 98, 99 and 100.
     private func drain() {
         var failed = false
         while true {
-            let next: (raw: Int, isNew: Bool)? = lock.withLock {
-                guard let value = pending else {
-                    draining = false
-                    return nil
+            // Everything that is waiting, newest only.
+            while true {
+                let next: (raw: Int, isNew: Bool)? = lock.withLock {
+                    guard let value = pending else { return nil }
+                    pending = nil
+                    let raw = Int((min(max(value, 0), 1) * Double(maximum)).rounded())
+                    return (raw, raw != lastSent)
                 }
-                pending = nil
-                let raw = Int((min(max(value, 0), 1) * Double(maximum)).rounded())
-                return (raw, raw != lastSent)
-            }
-            guard let next else { break }
-            guard next.isNew else { continue }
-            if write(raw: next.raw) {
-                lock.withLock {
-                    lastSent = next.raw
-                    lastExchange = uptimeNanos()
+                guard let next else { break }
+                guard next.isNew else { continue }
+                if write(raw: next.raw) {
+                    lock.withLock {
+                        lastSent = next.raw
+                        lastExchange = uptimeNanos()
+                    }
+                } else {
+                    failed = true
                 }
-            } else {
-                failed = true
+                usleep(DDCMonitor.pauseAfterWrite)
             }
-            usleep(DDCMonitor.pauseAfterWrite)
+
+            // The finger has stopped, or is between two movements. Let the monitor finish, then say the
+            // last level again, and where the monitor answers, look and correct it.
+            usleep(DDCMonitor.settleTime)
+            let resting: (raw: Int, answers: Bool)? = lock.withLock {
+                guard pending == nil, let raw = lastSent else { return nil }
+                return (raw, answering == .yes)
+            }
+            if let resting, !failed {
+                _ = write(raw: resting.raw)
+                if resting.answers {
+                    for _ in 0..<2 {
+                        usleep(DDCMonitor.settleTime)
+                        guard lock.withLock({ pending == nil }),
+                              let reading = read(), reading.current != resting.raw else { break }
+                        _ = write(raw: resting.raw)
+                    }
+                }
+            }
+
+            let finished: Bool = lock.withLock {
+                guard pending == nil else { return false }
+                draining = false
+                lastExchange = uptimeNanos()
+                return true
+            }
+            if finished { break }
         }
         let remember: Double? = lock.withLock { answering == .no ? level : nil }
         if let remember { MonitorMemory.store(remember, for: identity) }

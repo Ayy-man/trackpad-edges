@@ -2,6 +2,8 @@
 
 A small menu bar app for MacBook trackpads (and the Magic Trackpad).
 
+![The four gestures: slide the right edge for volume, slide the left edge for brightness, tap the top right corner to mute, double tap the top left corner to play or pause](docs/demo.gif)
+
 - Slide one finger along the **right edge** to change the volume.
 - Slide one finger along the **left edge** to change the brightness of the display the pointer is on.
 - Tap the **top right corner** to mute or unmute. Double tap the **top left corner** to play or pause.
@@ -82,6 +84,7 @@ scripts/test.sh                        # the gesture engine's unit tests
 .build/debug/TrackpadEdges --selftest  # scripted slides and taps against the real machine
 .build/debug/TrackpadEdges --watch     # dry run: what the gesture engine makes of your real touches
 swift scripts/make-icon.swift          # redraw Resources/AppIcon.icns
+swift scripts/make-demo.swift          # redraw docs/demo.gif, the animation at the top of this page
 ```
 
 `--watch` listens to the real trackpads for 30 seconds (`--seconds N` for longer) and prints one line per touch: which trackpad, where the finger landed in millimetres, how far it moved and what the gesture engine made of it. It changes nothing and needs no permission, so it is the quick way to see why a slide or tap was or was not picked up. The installed app takes the same flags: `"/Applications/Trackpad Edges.app/Contents/MacOS/TrackpadEdges" --watch`.
