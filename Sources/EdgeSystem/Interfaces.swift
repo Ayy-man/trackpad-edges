@@ -9,7 +9,8 @@ import EdgeCore
 public protocol TouchSourcing: AnyObject {
     /// Called for every frame, on a background thread, in order. Set before `start()`.
     var onFrame: ((TouchFrame) -> Void)? { get set }
-    /// Size of the first trackpad found, or nil if there is none.
+    /// Size of the built-in trackpad (else the first one found), or nil if there is none. Only a starting
+    /// value: each frame carries the size of the trackpad it came from.
     var surface: SurfaceSize? { get }
     /// True if at least one trackpad is streaming.
     var isRunning: Bool { get }

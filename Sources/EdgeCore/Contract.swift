@@ -26,9 +26,12 @@ public struct TouchFrame: Equatable, Sendable {
     /// Seconds, monotonic. Only differences matter.
     public var timestamp: TimeInterval
     public var touches: [TouchPoint]
+    /// Size of the trackpad this frame came from, or nil if the source does not say. With a Magic Trackpad
+    /// next to the built-in one, each frame carries its own trackpad's size.
+    public var surface: SurfaceSize?
 
-    public init(timestamp: TimeInterval, touches: [TouchPoint]) {
-        self.timestamp = timestamp; self.touches = touches
+    public init(timestamp: TimeInterval, touches: [TouchPoint], surface: SurfaceSize? = nil) {
+        self.timestamp = timestamp; self.touches = touches; self.surface = surface
     }
 }
 

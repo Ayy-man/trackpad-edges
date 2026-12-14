@@ -7,6 +7,8 @@ A small menu bar app for MacBook trackpads (and the Magic Trackpad).
 - Tap the **top right corner** to mute or unmute. Double tap the **top left corner** to play or pause.
 - A small pill at the top of the screen shows the level while it changes.
 
+A Magic Trackpad works alongside the built-in trackpad. Each one is measured with its own size, so a corner is the same 14 mm square on both, and the settings window's picture takes the shape of whichever you touched last.
+
 While you slide, the cursor stays where it was. Which edge and corner does what, how wide the edges are and how far you slide for the full range are all settings.
 
 ## Build and install
@@ -64,7 +66,6 @@ tccutil reset Accessibility local.trackpad-edges
 - **Touches are ignored while you type or press.** A touch that lands, starts sliding or finishes a tap within 0.4 s of a key press is ignored (a palm brushing the pad), and so is a slide that starts with the trackpad button held down (selecting text along the edge). Very large contacts are treated as a palm. The palm size cutoff has not been measured against real palms; it is `maxFingerSize` in `Sources/EdgeCore/Tuning.swift`.
 - **The last 24 ms of a slide are dropped**, so the fingertip peeling off the glass does not nudge the level as you let go.
 - **With tap to click on, a real press in a corner that has an action can be lost**: the app cannot tell it from the click a tap makes until the finger lifts.
-- **A Magic Trackpad used next to the built-in one is measured with the built-in one's size**, so its edge strips and corners come out a little larger.
 - **Double tap corners let the first tap through.** The first tap of a pair still clicks if tap to click is on; only the second is held back.
 - **The media keys go wherever macOS sends them**, the same as the keyboard's keys.
 - **The build is for this Mac's processor only.** The brightness pill appears on the display whose brightness is changing; the other pills appear on the screen you are working on.
@@ -76,8 +77,11 @@ swift build --disable-sandbox          # debug build of the bare binary
 scripts/test.sh                        # the gesture engine's unit tests
 .build/debug/TrackpadEdges --diagnose  # command line checks of the system layer
 .build/debug/TrackpadEdges --selftest  # scripted slides and taps against the real machine
+.build/debug/TrackpadEdges --watch     # dry run: what the gesture engine makes of your real touches
 swift scripts/make-icon.swift          # redraw Resources/AppIcon.icns
 ```
+
+`--watch` listens to the real trackpads for 30 seconds (`--seconds N` for longer) and prints one line per touch: which trackpad, where the finger landed in millimetres, how far it moved and what the gesture engine made of it. It changes nothing and needs no permission, so it is the quick way to see why a slide or tap was or was not picked up. The installed app takes the same flags: `"/Applications/Trackpad Edges.app/Contents/MacOS/TrackpadEdges" --watch`.
 
 `--selftest` plays a scripted finger through the real app logic: a slide up and back down on each edge and two taps in the top right corner. It changes the volume, brightness and mute for a few seconds, holds the cursor during the two slides, then puts everything back exactly and prints PASS or FAIL for each check. It never sends a media key and never reads or writes the saved settings. `--selftest --hold 3` keeps the pill up for three seconds after each step.
 

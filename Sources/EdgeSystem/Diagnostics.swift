@@ -72,6 +72,12 @@ private final class TouchTally: @unchecked Sendable {
     private var lastTimestamp: TimeInterval?
     private var lines: [String] = []
     private var clockLine: String?
+    /// How many frames with a contact carried each size ("none" for a frame that carried no size).
+    private var sizes: [String: Int] = [:]
+
+    static func sizeName(_ surface: SurfaceSize?) -> String {
+        surface.map { String(format: "%.2f x %.2f mm", $0.widthMM, $0.heightMM) } ?? "none"
+    }
 
     func sawRaw(_ pointer: UnsafeRawPointer?, count: Int, timestamp: Double) {
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -105,6 +111,7 @@ private final class TouchTally: @unchecked Sendable {
             contacts += frame.touches.count
             mostContacts = max(mostContacts, frame.touches.count)
             if frame.touches.contains(where: \.isTouching) { framesWithFinger += 1 }
+            if !frame.touches.isEmpty { sizes[TouchTally.sizeName(frame.surface), default: 0] += 1 }
             if let last = lastTimestamp, frame.timestamp < last { outOfOrder += 1 }
             lastTimestamp = frame.timestamp
         }
@@ -114,12 +121,13 @@ private final class TouchTally: @unchecked Sendable {
         var callbacks = 0, frames = 0, framesWithFinger = 0, contacts = 0, mostContacts = 0, outOfOrder = 0
         var lines: [String] = []
         var clockLine: String?
+        var sizes: [String: Int] = [:]
     }
 
     func totals() -> Totals {
         lock.withLock {
             Totals(callbacks: callbacks, frames: frames, framesWithFinger: framesWithFinger, contacts: contacts,
-                   mostContacts: mostContacts, outOfOrder: outOfOrder, lines: lines, clockLine: clockLine)
+                   mostContacts: mostContacts, outOfOrder: outOfOrder, lines: lines, clockLine: clockLine, sizes: sizes)
         }
     }
 }
@@ -268,7 +276,7 @@ private final class DiagnosticRun {
         check(!trackpads.isEmpty, "\(trackpads.count) trackpad\(trackpads.count == 1 ? "" : "s") found (\(devices.count) multitouch device\(devices.count == 1 ? "" : "s") listed)",
               else: "no trackpad found (\(devices.count) multitouch devices listed)")
         if let surface = source.surface {
-            ok(String(format: "surface reported to the app: %.2f x %.2f mm", surface.widthMM, surface.heightMM))
+            ok(String(format: "size the app starts with: %.2f x %.2f mm (each frame then carries its own trackpad's)", surface.widthMM, surface.heightMM))
         } else {
             bad("no surface size reported")
         }
@@ -302,6 +310,14 @@ private final class DiagnosticRun {
         } else {
             for line in totals.lines { note(line) }
             if let clock = totals.clockLine { note(clock) }
+        }
+        if !totals.sizes.isEmpty {
+            // Every frame with a contact must say which trackpad it came from, by that trackpad's own size.
+            let listed = Set(trackpads.map { TouchTally.sizeName($0.surface) })
+            let summary = totals.sizes.sorted { $0.key < $1.key }.map { "\($0.value) frames carried \($0.key)" }.joined(separator: ", ")
+            check(totals.sizes.keys.allSatisfy { $0 != "none" && listed.contains($0) },
+                  "every frame carried the size of the trackpad it came from: \(summary)",
+                  else: "frames carried a size no listed trackpad has: \(summary)")
         }
 
         let restarted = source.restart()
@@ -370,7 +386,7 @@ private final class DiagnosticRun {
             let finger = frame.touches[0], hover = frame.touches[1]
             check(finger.isTouching && finger.x == 0.5 && finger.y == 0.5 && finger.size == 0.5
                     && !hover.isTouching && hover.x == 0.25 && hover.y == 0.75,
-                  "a made-up frame came through the delivery path with its fields intact",
+                  "a made-up frame came through the delivery path with its fields intact, carrying \(TouchTally.sizeName(frame.surface))",
                   else: "a made-up frame came through changed: \(frame.touches)")
         } else {
             bad("a made-up frame was not delivered to the handler")

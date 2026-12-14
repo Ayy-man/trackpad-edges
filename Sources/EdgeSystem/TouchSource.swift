@@ -235,6 +235,8 @@ final class TouchHub: @unchecked Sendable {
     private var accepting = false
     private var running = false
     private var activeRefs: [MTDeviceRef] = []
+    /// The size of each trackpad that may deliver frames, so every frame can carry its own trackpad's size.
+    private var activeSurfaces: [MTDeviceRef: SurfaceSize] = [:]
     private var cachedSurface: SurfaceSize?
     private var surfaceKnown = false
     private var arbiter = FrameArbiter()
@@ -405,11 +407,14 @@ final class TouchHub: @unchecked Sendable {
         }
         var candidates = found.devices
         let trackpadRefs = candidates.filter(\.info.isTrackpad).map(\.ref)
+        var surfaces: [MTDeviceRef: SurfaceSize] = [:]
+        for device in candidates where device.info.isTrackpad { surfaces[device.ref] = device.info.surface }
         state.withLock {
             cachedSurface = TouchHub.surface(of: candidates)
             surfaceKnown = true
             // Open the gate before the first device starts so its very first frame is not lost.
             activeRefs = trackpadRefs
+            activeSurfaces = surfaces
             accepting = !trackpadRefs.isEmpty
         }
         var startedRefs: [MTDeviceRef] = []
@@ -454,6 +459,7 @@ final class TouchHub: @unchecked Sendable {
             accepting = false
             running = false
             activeRefs = []
+            activeSurfaces = [:]
             arbiter.forgetOwner()
         }
         closeOpenTouchOnControl()
@@ -543,6 +549,7 @@ final class TouchHub: @unchecked Sendable {
             var observer: ((MTDeviceRef, UnsafeRawPointer?, Int, Double) -> Void)?
             var closingTimestamp: TimeInterval?
             var timestamp: TimeInterval
+            var surface: SurfaceSize?
         }
         let decided: Delivery? = state.withLock {
             guard accepting, activeRefs.contains(device) else { return nil }
@@ -550,7 +557,8 @@ final class TouchHub: @unchecked Sendable {
                                                 anyTouching: anyTouching, now: now) else { return nil }
             deliveringThread = pthread_self()
             return Delivery(handler: handler, observer: rawObserver,
-                            closingTimestamp: admission.closingTimestamp, timestamp: admission.timestamp)
+                            closingTimestamp: admission.closingTimestamp, timestamp: admission.timestamp,
+                            surface: activeSurfaces[device])
         }
         guard let decided else { return }
         defer { state.withLock { deliveringThread = nil } }
@@ -558,9 +566,10 @@ final class TouchHub: @unchecked Sendable {
         decided.observer?(device, UnsafeRawPointer(touches), contactCount, rawTimestamp)
         guard let handler = decided.handler else { return }
         if let closingTimestamp = decided.closingTimestamp {
+            // The frame that closes the other trackpad's touch carries no size: it belongs to neither.
             handler(TouchFrame(timestamp: closingTimestamp, touches: []))
         }
-        handler(TouchFrame(timestamp: decided.timestamp, touches: points))
+        handler(TouchFrame(timestamp: decided.timestamp, touches: points, surface: decided.surface))
     }
 }
 

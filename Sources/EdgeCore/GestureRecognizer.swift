@@ -42,6 +42,13 @@ public struct GestureRecognizer: Sendable {
     public mutating func process(_ frame: TouchFrame) -> [GestureEvent] {
         var events: [GestureEvent] = []
 
+        // A frame from a trackpad of another size (the built-in one and a Magic Trackpad) is the same as
+        // assigning `surface` before the call. A size that cannot be used is left out, not adopted.
+        if let size = frame.surface, size != surface,
+           size.widthMM.isFinite, size.heightMM.isFinite, size.widthMM > 0, size.heightMM > 0 {
+            surface = size
+        }
+
         // `settings` or `surface` was assigned directly since the last call: behave as `update(settings:)` would.
         if needsResync { events += reset() }
 

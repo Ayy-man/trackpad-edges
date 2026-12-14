@@ -77,6 +77,8 @@ final class EdgeController {
     private var drainScheduled = false
     private var lastDrainUptime: TimeInterval = 0
     private var previewActive = false
+    /// The size the latest frame carried: the trackpad in use, when there is more than one.
+    private var frameSurface: SurfaceSize?
     private var previewLatest: TouchFrame?
     private var previewScheduled = false
     /// The touch now on the pad is not treated as a gesture: the user was typing when it arrived (a palm
@@ -283,8 +285,10 @@ final class EdgeController {
     }
 
     private func refreshSurface() {
-        let found = services.touch.surface ?? .fallback
+        let reported = services.touch.surface ?? .fallback
         lock.lock()
+        // Once a frame has said which trackpad is in use, that size stays until another trackpad is touched.
+        let found = frameSurface ?? reported
         if recognizer.surface != found {
             let closing = recognizer.reset()
             applyLocked(closing)
@@ -410,10 +414,17 @@ final class EdgeController {
     private func handleFrame(_ frame: TouchFrame) {
         var drainDelay: TimeInterval?
         var schedulePreview = false
+        var newSurface: SurfaceSize?
         let now = ProcessInfo.processInfo.systemUptime
 
         lock.lock()
         lastFrameUptime = now
+        if let size = frame.surface, size != frameSurface {
+            // Another trackpad is in use. The recognizer takes the size from the frame itself; the main
+            // thread hears about it for the settings window's picture.
+            frameSurface = size
+            newSurface = size
+        }
         if enabled {
             let events = recognizer.process(frame)
             if !events.isEmpty {
@@ -461,6 +472,13 @@ final class EdgeController {
         if schedulePreview {
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.previewInterval) { [weak self] in
                 self?.deliverPreview()
+            }
+        }
+        if let newSurface {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.surface != newSurface else { return }
+                self.surface = newSurface
+                self.onStatusChanged?()
             }
         }
     }

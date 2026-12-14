@@ -8,6 +8,9 @@ let testSurface = SurfaceSize(widthMM: 120, heightMM: 80)
 /// The built-in trackpad that was probed on the real machine.
 let realSurface = SurfaceSize(widthMM: 121.94, heightMM: 74.08)
 
+/// The Magic Trackpad that was probed on the real machine.
+let magicSurface = SurfaceSize(widthMM: 156, heightMM: 110.4)
+
 /// The hardware sends a frame every 8 ms while anything is on the pad.
 let frameInterval: Double = 0.008
 
@@ -176,6 +179,8 @@ struct Sim {
     var recognizer: GestureRecognizer
     /// Timestamp of the last frame sent.
     var time: Double = 50
+    /// The size every frame carries from now on, as frames from a real trackpad do. nil carries none.
+    var carried: SurfaceSize?
     private(set) var grammar = GrammarChecker()
 
     init(_ settings: Settings = Settings(), surface: SurfaceSize = testSurface) {
@@ -193,7 +198,7 @@ struct Sim {
     @discardableResult
     mutating func frame(at timestamp: Double, _ touches: [TouchPoint]) -> [GestureEvent] {
         time = timestamp
-        return record(recognizer.process(TouchFrame(timestamp: timestamp, touches: touches)))
+        return record(recognizer.process(TouchFrame(timestamp: timestamp, touches: touches, surface: carried)))
     }
 
     /// Sends a frame `after` seconds past the previous one.
