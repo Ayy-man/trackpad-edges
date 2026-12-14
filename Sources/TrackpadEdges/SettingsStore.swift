@@ -14,6 +14,7 @@ final class SettingsStore {
 
     private static let askedForAccessibilityKey = "accessibilityAsked"
     private static let launchedBeforeKey = "launchedBefore"
+    private static let hadAccessibilityKey = "accessibilityHeld"
 
     init(defaults: UserDefaults?) {
         self.defaults = defaults
@@ -63,6 +64,13 @@ final class SettingsStore {
     var askedForAccessibility: Bool {
         get { flag(Self.askedForAccessibilityKey) }
         set { setFlag(Self.askedForAccessibilityKey, newValue) }
+    }
+
+    /// True once the app has run with the Accessibility permission. If it is then missing at a later
+    /// launch, the permission was lost (a rebuilt app has a new signature, which voids the old grant).
+    var hadAccessibility: Bool {
+        get { flag(Self.hadAccessibilityKey) }
+        set { setFlag(Self.hadAccessibilityKey, newValue) }
     }
 
     /// False on the very first launch.

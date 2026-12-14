@@ -38,11 +38,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         let firstLaunch = !store.launchedBefore
         store.launchedBefore = true
+        let hadAccessibility = store.hadAccessibility
         controller.start(promptForAccessibility: true)
         model.statusChanged()
 
-        // The first time, show what the app is; after that it lives quietly in the menu bar.
-        if firstLaunch { showSettings() }
+        // The first time, show what the app is; after that it lives quietly in the menu bar. The one
+        // exception: the permission it used to have is gone (a rebuilt copy has a new signature, which
+        // voids the old grant). Say so instead of quietly working in the reduced way.
+        if firstLaunch || (hadAccessibility && !controller.isTrusted) { showSettings() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

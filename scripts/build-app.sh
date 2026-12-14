@@ -61,8 +61,17 @@ if [ "$INSTALL" = 1 ]; then
     fi
   fi
   echo "Installing to $INSTALLED..."
+  REPLACING=0
+  [ -d "$INSTALLED" ] && REPLACING=1
   rm -rf "$INSTALLED"
   ditto "$APP" "$INSTALLED"
   codesign --verify --deep --strict "$INSTALLED"
+  if [ "$REPLACING" = 1 ]; then
+    # An ad-hoc signature is different on every build, so the Accessibility grant given to the old copy
+    # no longer matches and cannot be reused: the switch in System Settings would look on and do nothing.
+    # Clearing the stale entry makes the new copy ask again cleanly.
+    tccutil reset Accessibility "$BUNDLE_ID" >/dev/null 2>&1 || true
+    echo "Replaced the old copy. Its Accessibility permission was tied to the old build; the app will ask again."
+  fi
   echo "Installed. Open \"$APP_NAME\" from Applications to start it."
 fi

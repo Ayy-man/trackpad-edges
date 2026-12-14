@@ -63,7 +63,8 @@ enum PillContent: Equatable {
 
 /// Owns the panel. Main thread only.
 final class LevelPill {
-    /// Names the display the pill should sit on. Nil or unknown falls back to the main screen.
+    /// Names the display whose brightness is being changed; the brightness pill sits on it. Every other
+    /// pill, and brightness when this is nil or unknown, goes to the screen the user is working on.
     var displayProvider: () -> CGDirectDisplayID? = { nil }
     /// The self-test raises this so each state stays up long enough to screenshot.
     var minimumLinger: TimeInterval = 0
@@ -76,6 +77,7 @@ final class LevelPill {
     private var hideTimer: Timer?
     private var fadeTimer: Timer?
     private var placedSize = NSSize.zero
+    private var placedForBrightness = false
 
     private static let fadeIn: TimeInterval = 0.12
     private static let fadeOut: TimeInterval = 0.25
@@ -88,9 +90,12 @@ final class LevelPill {
         let size = view.fittingPillSize
 
         // Screens come and go, so the pill is placed again each time it appears or changes shape.
-        if phase != .visible || size != placedSize {
-            place(panel, size: size)
+        var forBrightness = false
+        if case .brightness = content { forBrightness = true }
+        if phase != .visible || size != placedSize || forBrightness != placedForBrightness {
+            place(panel, size: size, onBrightnessDisplay: forBrightness)
             placedSize = size
+            placedForBrightness = forBrightness
         }
 
         switch phase {
@@ -171,8 +176,8 @@ final class LevelPill {
 
     // MARK: Placement
 
-    private func targetScreen() -> NSScreen? {
-        if let id = displayProvider() {
+    private func targetScreen(onBrightnessDisplay: Bool) -> NSScreen? {
+        if onBrightnessDisplay, let id = displayProvider() {
             let key = NSDeviceDescriptionKey("NSScreenNumber")
             if let match = NSScreen.screens.first(where: { ($0.deviceDescription[key] as? NSNumber)?.uint32Value == id }) {
                 return match
@@ -181,8 +186,8 @@ final class LevelPill {
         return NSScreen.main ?? NSScreen.screens.first
     }
 
-    private func place(_ panel: NSPanel, size: NSSize) {
-        guard let screen = targetScreen() else {
+    private func place(_ panel: NSPanel, size: NSSize, onBrightnessDisplay: Bool) {
+        guard let screen = targetScreen(onBrightnessDisplay: onBrightnessDisplay) else {
             panel.setContentSize(size)
             return
         }

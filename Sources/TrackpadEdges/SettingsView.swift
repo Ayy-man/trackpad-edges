@@ -127,7 +127,7 @@ struct SettingsView: View {
                 Text("Accessibility")
                 Text(model.trusted
                      ? "Holds the cursor still, holds back corner clicks, sends media keys."
-                     : "Levels still work without it, but the cursor moves, corner taps click and media keys aren't sent.")
+                     : "Levels still work without it, but the cursor moves, corner taps click and media keys aren't sent. If Trackpad Edges is already switched on in the list, remove it with the minus button and add it again.")
             }
         }
     }
