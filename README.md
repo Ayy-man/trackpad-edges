@@ -1,0 +1,78 @@
+# Trackpad Edges
+
+A small menu bar app for MacBook trackpads (and the Magic Trackpad).
+
+- Slide one finger along the **right edge** to change the volume.
+- Slide one finger along the **left edge** to change the display brightness.
+- Tap the **top right corner** to mute or unmute. Double tap the **top left corner** to play or pause.
+- A small pill at the top of the screen shows the level while it changes.
+
+While you slide, the cursor stays where it was. Which edge and corner does what, how wide the edges are and how far you slide for the full range are all settings.
+
+## Build and install
+
+You need macOS 14 or later and the Xcode Command Line Tools (`xcode-select --install`). Xcode itself is not needed.
+
+```sh
+scripts/build-app.sh             # builds build/Trackpad Edges.app and checks its signature
+scripts/build-app.sh --install   # also copies it to /Applications (quits a running copy first)
+```
+
+Then open **Trackpad Edges** from Applications. It has no Dock icon; look for the hand-on-a-pad icon in the menu bar. The first time it opens, it shows its settings window.
+
+The app is signed ad hoc (there is no developer certificate involved), which is fine for a Mac you built it on.
+
+## The one permission
+
+The app asks for **Accessibility** (System Settings > Privacy & Security > Accessibility). It uses it for three things: keeping the cursor still while you slide, holding back the click a corner tap would otherwise make, and sending the play/pause, next and previous keys.
+
+Without it the app still works in a reduced way. Volume, brightness and mute still change, but apps see the cursor move during a slide, a corner tap also clicks if tap to click is on, and the media keys are not sent. The menu shows "Accessibility permission needed" with a "Grant…" item until it is granted; the app notices within a couple of seconds, with no restart.
+
+## Settings
+
+Click the menu bar icon and choose **Settings…**. Opening the app again while it is running does the same, which helps if the icon is hidden behind the notch.
+
+- **General:** enabled, open at login, show level pill, haptic feedback.
+- **Edges:** what each edge does (none, volume, brightness), the edge width, the travel for the full range, and reverse direction.
+- **Corners:** an action for each corner (none, play/pause, mute, next track, previous track), single or double tap, and the corner size.
+- **Permission:** whether Accessibility is granted, with a button to the right pane.
+
+The picture at the top shows the edges and corners at their real size and a dot for each finger on the pad. "Restore defaults" puts everything back.
+
+The menu's **Enabled** item switches the whole thing off and on without quitting.
+
+## Uninstall
+
+1. Turn off "Open at login" in the settings, then choose **Quit Trackpad Edges** from the menu.
+2. Delete `/Applications/Trackpad Edges.app`.
+3. To remove its saved settings and its Accessibility entry:
+
+```sh
+defaults delete local.trackpad-edges
+tccutil reset Accessibility local.trackpad-edges
+```
+
+## Known limits
+
+- **Rebuilding means granting Accessibility again.** An ad hoc signature changes with every build, so macOS treats a rebuilt app as a new one even though the switch still looks on. If the menu says the permission is needed after an update, run `tccutil reset Accessibility local.trackpad-edges`, then choose "Grant…" and switch it on again.
+- **It relies on private macOS frameworks** for the trackpad's raw touches and for brightness. A macOS update can break either. `TrackpadEdges --diagnose` reports what still works.
+- **Brightness is the built-in display's.** With the lid closed it falls back to the first display macOS lets it control, and many external monitors offer none; the pill then says "No brightness control".
+- **Some outputs have no volume control** (HDMI, some USB audio). The pill says "No volume control" instead of pretending.
+- **A slide must start in the edge strip, with one finger.** A touch that starts elsewhere and drifts to the edge does nothing, on purpose.
+- **Double tap corners let the first tap through.** The first tap of a pair still clicks if tap to click is on; only the second is held back.
+- **The media keys go wherever macOS sends them**, the same as the keyboard's keys.
+- **The build is for this Mac's processor only**, and the level pill always appears on the built-in display when it is in use.
+
+## For development
+
+```sh
+swift build --disable-sandbox          # debug build of the bare binary
+scripts/test.sh                        # the gesture engine's unit tests
+.build/debug/TrackpadEdges --diagnose  # command line checks of the system layer
+.build/debug/TrackpadEdges --selftest  # scripted slides and taps against the real machine
+swift scripts/make-icon.swift          # redraw Resources/AppIcon.icns
+```
+
+`--selftest` plays a scripted finger through the real app logic: a slide up and back down on each edge and two taps in the top right corner. It changes the volume, brightness and mute for a few seconds, holds the cursor during the two slides, then puts everything back exactly and prints PASS or FAIL for each check. It never sends a media key and never reads or writes the saved settings. `--selftest --hold 3` keeps the pill up for three seconds after each step.
+
+The code is in three parts: `Sources/EdgeCore` (the gesture engine, pure logic), `Sources/EdgeSystem` (touch frames, volume, brightness, media keys, cursor) and `Sources/TrackpadEdges` (the app: wiring, pill, settings window, menu bar item).

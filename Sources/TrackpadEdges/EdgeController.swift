@@ -1,0 +1,598 @@
+// The one object that owns the settings, the gesture recognizer and the system services.
+//
+// Threads:
+//   - The touch source calls `handleFrame` on its driver thread, about 125 times a second.
+//   - Everything else runs on the main thread.
+//
+// One lock (`lock`) guards everything both threads touch: the recognizer, the cursor-freeze flag, the
+// queue of work for the main thread and the preview hand-off. The cursor guard is called while that
+// lock is held, so "the recognizer said X" and "the cursor guard was told X" can never be reordered
+// between a frame and a reset coming from the main thread. The guard's methods return at once by
+// contract, so holding the lock across them is cheap.
+//
+// Level changes and the pill happen on the main thread. The driver thread only appends to a queue
+// (adding consecutive slide deltas together) and asks for one drain, no sooner than a display refresh
+// after the last one.
+
+import AppKit
+import EdgeCore
+import EdgeSystem
+
+final class EdgeController {
+    // MARK: Main-thread state
+
+    private(set) var settings: Settings
+    private(set) var surface: SurfaceSize = .fallback
+    private(set) var isTrusted = false
+    let services: SystemServices
+    let pill = LevelPill()
+
+    /// Called on the main thread after the settings changed, whoever changed them.
+    var onSettingsChanged: ((Settings) -> Void)?
+    /// Called on the main thread when Accessibility trust, the trackpad or its size changed.
+    var onStatusChanged: (() -> Void)?
+    /// Called on the main thread, at most 30 times a second, while the preview is on.
+    var onPreviewFrame: ((TouchFrame) -> Void)?
+    /// Self-test only: a line per gesture event and per level set. Set before `start()`, never after.
+    var trace: ((String) -> Void)?
+
+    private let store: SettingsStore
+    private var slides: [Edge: SlideState] = [:]
+    private var trustTimer: Timer?
+    private var touchRetryTimer: Timer?
+    private var restartWork: DispatchWorkItem?
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var started = false
+    /// Held while running. A menu bar app with no window is a candidate for App Nap, which delays timers
+    /// by seconds; the level hop and the pill's fade both rely on short ones. This does not keep the Mac awake.
+    private var activity: NSObjectProtocol?
+
+    /// One slide's running level. `level` is nil once the control turned out to be unavailable.
+    private struct SlideState {
+        var action: EdgeAction
+        var level: Double?
+        var muted = false
+        var unmuteFailed = false
+        /// Which sixteenth the level is in (0...15), with a little hysteresis.
+        var step = 0
+        var atEnd = false
+    }
+
+    // MARK: State guarded by `lock`
+
+    private let lock = NSLock()
+    private var recognizer: GestureRecognizer
+    private var enabled: Bool
+    /// True while this object has the cursor frozen.
+    private var frozen = false
+    private var watchdogArmed = false
+    private var lastFrameUptime: TimeInterval = 0
+    private var queue: [MainWork] = []
+    private var drainScheduled = false
+    private var lastDrainUptime: TimeInterval = 0
+    private var previewActive = false
+    private var previewLatest: TouchFrame?
+    private var previewScheduled = false
+
+    private let watchdogQueue = DispatchQueue(label: "local.trackpad-edges.watchdog", qos: .userInteractive)
+
+    /// What the main thread does for a gesture event. A slide's action travels with it, so a settings
+    /// change that lands between the frame and the drain cannot relabel it.
+    private enum MainWork {
+        case slideBegan(Edge, EdgeAction)
+        case slideChanged(Edge, delta: Double)
+        case slideEnded(Edge)
+        case cornerTapped(Corner, CornerAction)
+    }
+
+    // MARK: Tuning
+
+    /// Levels are set at most this often (one 60 Hz refresh), however fast frames arrive.
+    private static let minDrainInterval: TimeInterval = 1.0 / 60.0
+    private static let previewInterval: TimeInterval = 1.0 / 30.0
+    private static let clickHoldTimeout: TimeInterval = 0.6
+    private static let clickHoldGrace: TimeInterval = 0.25
+    /// With the cursor frozen and no frame for this long, the driver has gone quiet: let the cursor go.
+    private static let frameSilenceLimit: TimeInterval = 1.0
+    private static let hapticSteps = 16
+    private static let hapticHysteresis = 0.004
+
+    // MARK: Life cycle
+
+    init(services: SystemServices, store: SettingsStore) {
+        self.services = services
+        self.store = store
+        let loaded = store.load()
+        self.settings = loaded
+        self.enabled = loaded.enabled
+        self.recognizer = GestureRecognizer(settings: loaded, surface: .fallback)
+        pill.displayProvider = { [services] in services.brightness.displayID }
+    }
+
+    /// Starts the touch source and the Accessibility check.
+    /// - Parameter promptForAccessibility: show the system prompt if this is the first launch.
+    func start(promptForAccessibility: Bool) {
+        precondition(Thread.isMainThread)
+        guard !started else { return }
+        started = true
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "Responding to trackpad gestures")
+
+        services.touch.onFrame = { [weak self] frame in self?.handleFrame(frame) }
+        services.touch.start()
+        refreshSurface()
+        startTouchRetryIfNeeded()
+
+        isTrusted = services.cursor.isTrusted
+        if isTrusted {
+            services.cursor.activate()
+        } else {
+            if promptForAccessibility && !store.askedForAccessibility {
+                store.askedForAccessibility = true
+                services.cursor.requestTrust()
+            }
+            startTrustPolling()
+        }
+
+        let workspace = NSWorkspace.shared.notificationCenter
+        observers.append((workspace, workspace.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.resync()
+        }))
+        let center = NotificationCenter.default
+        observers.append((center, center.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.resync()
+        }))
+    }
+
+    /// Stops everything and lets go of the cursor and of clicks. Safe to call twice.
+    func shutdown() {
+        precondition(Thread.isMainThread)
+        for (center, token) in observers { center.removeObserver(token) }
+        observers.removeAll()
+        trustTimer?.invalidate(); trustTimer = nil
+        touchRetryTimer?.invalidate(); touchRetryTimer = nil
+        restartWork?.cancel(); restartWork = nil
+
+        services.touch.stop()
+        lock.lock()
+        enabled = false
+        let closing = recognizer.reset()
+        applyLocked(closing)
+        releaseCursorLocked()
+        services.cursor.endClickHold(grace: 0)
+        queue.removeAll()
+        previewActive = false
+        lock.unlock()
+        slides.removeAll()
+        pill.hideNow()
+        if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+    }
+
+    // MARK: Settings
+
+    /// Replaces the settings: closes any gesture in progress, saves, and tells the UI.
+    func update(_ newSettings: Settings) {
+        precondition(Thread.isMainThread)
+        let new = newSettings.clamped()
+        guard new != settings else { return }
+
+        lock.lock()
+        enabled = new.enabled
+        let closing = recognizer.update(settings: new)
+        applyLocked(closing)
+        releaseCursorLocked()
+        lock.unlock()
+        // Finish whatever was queued (and the closing events) before the new settings take over here.
+        drain()
+
+        settings = new
+        store.save(new)
+        if !new.showLevelPill { pill.hideNow() }
+        onSettingsChanged?(new)
+    }
+
+    /// After a wake or a change of screens: drop any gesture, free the cursor, find the trackpads again.
+    func resync() {
+        precondition(Thread.isMainThread)
+        resetGesture()
+        // These notifications arrive in bursts; one restart shortly after the last one is enough.
+        restartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.started else { return }
+            self.services.touch.restart()
+            self.resetGesture()
+            self.refreshSurface()
+            self.startTouchRetryIfNeeded()
+        }
+        restartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func resetGesture() {
+        lock.lock()
+        let closing = recognizer.reset()
+        applyLocked(closing)
+        releaseCursorLocked()
+        lock.unlock()
+        drain()
+    }
+
+    private func refreshSurface() {
+        let found = services.touch.surface ?? .fallback
+        lock.lock()
+        if recognizer.surface != found {
+            let closing = recognizer.reset()
+            applyLocked(closing)
+            releaseCursorLocked()
+            recognizer.surface = found
+        }
+        lock.unlock()
+        drain()
+        if found != surface {
+            surface = found
+        }
+        onStatusChanged?()
+    }
+
+    /// A trackpad can be missing at login or arrive later (a Magic Trackpad). Keep looking until one streams.
+    private func startTouchRetryIfNeeded() {
+        guard touchRetryTimer == nil, !services.touch.isRunning else { return }
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] timer in
+            guard let self, self.started else { timer.invalidate(); return }
+            if !self.services.touch.isRunning { self.services.touch.restart() }
+            if self.services.touch.isRunning {
+                timer.invalidate()
+                self.touchRetryTimer = nil
+                self.refreshSurface()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        touchRetryTimer = timer
+    }
+
+    // MARK: Accessibility
+
+    /// Reads the permission again (the menu and the settings window call this when they open).
+    func refreshTrust() {
+        precondition(Thread.isMainThread)
+        let now = services.cursor.isTrusted
+        guard now != isTrusted else { return }
+        isTrusted = now
+        if now {
+            trustTimer?.invalidate(); trustTimer = nil
+            services.cursor.activate()
+        } else {
+            startTrustPolling()
+        }
+        onStatusChanged?()
+    }
+
+    /// The user asked to grant the permission: make sure the app is listed, then open the pane.
+    func requestAccessibility() {
+        precondition(Thread.isMainThread)
+        store.askedForAccessibility = true
+        services.cursor.requestTrust()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        if !isTrusted { startTrustPolling() }
+    }
+
+    private func startTrustPolling() {
+        guard trustTimer == nil else { return }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refreshTrust() }
+        RunLoop.main.add(timer, forMode: .common)
+        trustTimer = timer
+    }
+
+    // MARK: Preview
+
+    /// Turns the 30 Hz preview feed on or off. Off, frames cause no main-thread work at all.
+    func setPreviewActive(_ active: Bool) {
+        lock.lock()
+        previewActive = active
+        if !active { previewLatest = nil }
+        lock.unlock()
+    }
+
+    private func deliverPreview() {
+        lock.lock()
+        let frame = previewLatest
+        previewLatest = nil
+        previewScheduled = false
+        lock.unlock()
+        if let frame { onPreviewFrame?(frame) }
+    }
+
+    // MARK: Driver thread
+
+    private func handleFrame(_ frame: TouchFrame) {
+        var drainDelay: TimeInterval?
+        var schedulePreview = false
+        let now = ProcessInfo.processInfo.systemUptime
+
+        lock.lock()
+        lastFrameUptime = now
+        if enabled {
+            let events = recognizer.process(frame)
+            if !events.isEmpty {
+                applyLocked(events)
+            }
+            if recognizer.isSliding {
+                // Normally frozen since `slideBegan`. Not frozen means the watchdog let go during a
+                // silence; the slide is still on, so hold the cursor where it is now.
+                if !frozen {
+                    services.cursor.noteAnchor()
+                    freezeLocked()
+                }
+                services.cursor.holdFreeze()
+            } else if frozen {
+                // The recognizer is not sliding, so nothing may stay frozen whatever events it sent.
+                releaseCursorLocked()
+            }
+            if !queue.isEmpty && !drainScheduled {
+                drainScheduled = true
+                drainDelay = max(0, lastDrainUptime + Self.minDrainInterval - now)
+            }
+        }
+        if previewActive {
+            previewLatest = frame
+            if !previewScheduled {
+                previewScheduled = true
+                schedulePreview = true
+            }
+        }
+        lock.unlock()
+
+        if let drainDelay {
+            if drainDelay <= 0 {
+                DispatchQueue.main.async { [weak self] in self?.drain() }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + drainDelay) { [weak self] in self?.drain() }
+            }
+        }
+        if schedulePreview {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.previewInterval) { [weak self] in
+                self?.deliverPreview()
+            }
+        }
+    }
+
+    /// Tells the cursor guard about each event and queues the main thread's share. Call with `lock` held.
+    private func applyLocked(_ events: [GestureEvent]) {
+        for event in events {
+            trace?("event  " + String(describing: event).replacingOccurrences(of: "EdgeCore.", with: ""))
+            switch event {
+            case .edgeTouchBegan:
+                services.cursor.noteAnchor()
+            case .edgeTouchCancelled:
+                // Always safe; `frozen` is cleared with it so a slide still running on the other edge
+                // is frozen again on its next frame.
+                releaseCursorLocked()
+            case .slideBegan(let edge):
+                freezeLocked()
+                queue.append(.slideBegan(edge, recognizer.settings.action(for: edge)))
+            case .slideChanged(let edge, let delta):
+                if case .slideChanged(let lastEdge, let lastDelta)? = queue.last, lastEdge == edge {
+                    queue[queue.count - 1] = .slideChanged(edge, delta: lastDelta + delta)
+                } else {
+                    queue.append(.slideChanged(edge, delta: delta))
+                }
+            case .slideEnded(let edge):
+                releaseCursorLocked()
+                queue.append(.slideEnded(edge))
+            case .cornerTouchBegan:
+                services.cursor.beginClickHold(timeout: Self.clickHoldTimeout)
+            case .cornerTouchCancelled:
+                services.cursor.endClickHold(grace: Self.clickHoldGrace)
+            case .cornerTapped(let corner, let action):
+                services.cursor.endClickHold(grace: Self.clickHoldGrace)
+                queue.append(.cornerTapped(corner, action))
+            }
+        }
+    }
+
+    /// Call with `lock` held.
+    private func freezeLocked() {
+        services.cursor.beginFreeze()
+        frozen = true
+        guard !watchdogArmed else { return }
+        watchdogArmed = true
+        watchdogQueue.asyncAfter(deadline: .now() + Self.frameSilenceLimit / 2) { [weak self] in
+            self?.watchdogCheck()
+        }
+    }
+
+    /// Call with `lock` held. `endFreeze` is safe when nothing is frozen.
+    private func releaseCursorLocked() {
+        services.cursor.endFreeze()
+        frozen = false
+    }
+
+    /// Runs on the watchdog queue while the cursor is frozen. If frames stop arriving mid-slide (the
+    /// trackpad was unplugged, the driver stalled) nothing else would ever end the freeze.
+    private func watchdogCheck() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard frozen else {
+            watchdogArmed = false
+            return
+        }
+        if ProcessInfo.processInfo.systemUptime - lastFrameUptime > Self.frameSilenceLimit {
+            trace?("watchdog  no frames for \(Self.frameSilenceLimit) s, cursor released")
+            releaseCursorLocked()
+            watchdogArmed = false
+            return
+        }
+        watchdogQueue.asyncAfter(deadline: .now() + Self.frameSilenceLimit / 2) { [weak self] in
+            self?.watchdogCheck()
+        }
+    }
+
+    // MARK: Main thread: levels, pill, haptics
+
+    /// Does the queued work. Runs on the main thread, from the scheduled hop or directly.
+    private func drain() {
+        precondition(Thread.isMainThread)
+        lock.lock()
+        let work = queue
+        queue.removeAll(keepingCapacity: true)
+        drainScheduled = false
+        lastDrainUptime = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
+        for item in work { perform(item) }
+    }
+
+    private func perform(_ work: MainWork) {
+        switch work {
+        case .slideBegan(let edge, let action): beginSlide(edge, action)
+        case .slideChanged(let edge, let delta): changeSlide(edge, delta)
+        case .slideEnded(let edge): slides[edge] = nil
+        case .cornerTapped(_, let action): cornerTapped(action)
+        }
+    }
+
+    private func beginSlide(_ edge: Edge, _ action: EdgeAction) {
+        var state = SlideState(action: action)
+        switch action {
+        case .none:
+            return
+        case .volume:
+            if let level = services.volume.volume {
+                state.level = min(max(level, 0), 1)
+                state.muted = services.volume.isMuted ?? false
+                showPill(.volume(level: level, muted: state.muted))
+            } else {
+                showPill(Self.noVolume)
+            }
+        case .brightness:
+            if let level = services.brightness.brightness {
+                state.level = min(max(level, 0), 1)
+                showPill(.brightness(level: level))
+            } else {
+                showPill(Self.noBrightness)
+            }
+        }
+        if let level = state.level {
+            state.step = min(Self.hapticSteps - 1, Int(level * Double(Self.hapticSteps)))
+            state.atEnd = level <= 0 || level >= 1
+        }
+        slides[edge] = state
+    }
+
+    private func changeSlide(_ edge: Edge, _ delta: Double) {
+        // No state: the slide never began here. Nil level: the control is unavailable, already said so.
+        guard var state = slides[edge], let old = state.level else { return }
+        // A running level, clamped as it goes: pushing past an end is thrown away, so the first
+        // movement back takes effect at once.
+        let new = min(max(old + delta, 0), 1)
+        state.level = new
+
+        switch state.action {
+        case .none:
+            return
+        case .volume:
+            if delta > 0, state.muted, !state.unmuteFailed {
+                if let muted = services.volume.setMuted(false) {
+                    state.muted = muted
+                    state.unmuteFailed = muted
+                    trace?("set    mute off (raising the volume)")
+                } else {
+                    state.unmuteFailed = true
+                }
+            }
+            var shown = new
+            if new != old {
+                guard let actual = services.volume.setVolume(new) else {
+                    state.level = nil
+                    slides[edge] = state
+                    showPill(Self.noVolume)
+                    return
+                }
+                trace?(String(format: "set    volume %.4f (device reports %.4f)", new, actual))
+                // The running level is what the finger asked for; the device rounds it to its own steps.
+                // Show the device's figure only if it disagrees by more than rounding.
+                if abs(actual - new) > 0.04 { shown = actual }
+            }
+            showPill(.volume(level: shown, muted: state.muted))
+        case .brightness:
+            var shown = new
+            if new != old {
+                guard let actual = services.brightness.setBrightness(new) else {
+                    state.level = nil
+                    slides[edge] = state
+                    showPill(Self.noBrightness)
+                    return
+                }
+                trace?(String(format: "set    brightness %.4f (display reports %.4f)", new, actual))
+                if abs(actual - new) > 0.04 { shown = actual }
+            }
+            showPill(.brightness(level: shown))
+        }
+
+        if hapticDue(&state, level: new), settings.hapticFeedback {
+            services.haptics.tick()
+        }
+        slides[edge] = state
+    }
+
+    /// One tick each time the level moves into another sixteenth, and one on arriving at 0 or 1.
+    /// Never more than one per change, and none for sitting at an end.
+    private func hapticDue(_ state: inout SlideState, level: Double) -> Bool {
+        let steps = Double(Self.hapticSteps)
+        var step = state.step
+        while step < Self.hapticSteps - 1, level >= Double(step + 1) / steps + Self.hapticHysteresis { step += 1 }
+        while step > 0, level < Double(step) / steps - Self.hapticHysteresis { step -= 1 }
+        let crossed = step != state.step
+        state.step = step
+
+        let atEnd = level <= 0 || level >= 1
+        let arrived = atEnd && !state.atEnd
+        state.atEnd = atEnd
+        return crossed || arrived
+    }
+
+    private func cornerTapped(_ action: CornerAction) {
+        switch action {
+        case .none:
+            break
+        case .mute:
+            guard let muted = services.volume.isMuted, let now = services.volume.setMuted(!muted) else {
+                showPill(.unavailable(symbol: "speaker.slash.fill", label: "No mute control"))
+                return
+            }
+            trace?("set    mute \(now ? "on" : "off")")
+            let level = services.volume.volume ?? (now ? 0 : 1)
+            showPill(.volume(level: level, muted: now))
+        case .playPause:
+            sendMediaKey(.playPause)
+        case .nextTrack:
+            sendMediaKey(.nextTrack)
+        case .previousTrack:
+            sendMediaKey(.previousTrack)
+        }
+    }
+
+    private func sendMediaKey(_ key: MediaKey) {
+        trace?("send   media key \(key)")
+        if services.mediaKeys.send(key) {
+            showPill(.media(key))
+        } else {
+            showPill(.unavailable(symbol: PillContent.media(key).symbolName, label: "Needs Accessibility"))
+        }
+    }
+
+    private func showPill(_ content: PillContent) {
+        guard settings.showLevelPill else { return }
+        pill.show(content)
+    }
+
+    private static let noVolume = PillContent.unavailable(symbol: "speaker.slash.fill", label: "No volume control")
+    // There is no slashed sun among the system symbols; the slashed bulb is the nearest.
+    private static let noBrightness = PillContent.unavailable(symbol: "lightbulb.slash.fill", label: "No brightness control")
+}
