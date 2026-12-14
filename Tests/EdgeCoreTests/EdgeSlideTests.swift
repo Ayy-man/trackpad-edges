@@ -399,26 +399,57 @@ import Testing
         for _ in 0..<20_000 {
             y += Double.random(in: -0.004...0.004, using: &rng)
             y = min(max(y, 0), 1)
-            let x = Double.random(in: 0...1, using: &rng) // wandering sideways changes nothing
+            let x = Double.random(in: 0...0.15, using: &rng) // wandering up to 18 mm sideways changes nothing
             sum += deltas(sim.touch(x, y)).reduce(0, +)
             #expect(abs(sum * 0.6 - (y - start)) < Tuning.slideDeadband + 1e-9)
         }
         #expect(sim.lift() == [.slideEnded(.left)])
     }
 
-    @Test func aSlideKeepsGoingWhereverTheFingerWandersSideways() {
+    @Test func aSlideKeepsGoingWhileTheFingerWandersALittleSideways() {
         var sim = Sim()
         let start = sim.beginSlide(.right)
-        // All the way across to the other edge and into the top left corner.
-        var events = sim.glide(from: (0.98, start), to: (0.01, 0.99), frames: 50)
+        // 18 mm in from where it landed, well outside the strip, and up to the top.
+        var events = sim.glide(from: (0.98, start), to: (0.98 - mmX(18), 0.99), frames: 50)
         #expect(events.count == deltas(events).count)
         #expect(isClose(deltas(events).reduce(0, +), (0.99 - start) / 0.8))
         #expect(sim.recognizer.isSliding)
         // Purely sideways movement reports nothing.
-        events = sim.glide(from: (0.01, 0.99), to: (0.9, 0.99), frames: 50)
+        events = sim.glide(from: (0.98 - mmX(18), 0.99), to: (0.98, 0.99), frames: 50)
         #expect(events == [])
         #expect(sim.lift() == [.slideEnded(.right)])
         #expect(!sim.recognizer.isSliding)
+    }
+
+    @Test func aSlideEndsOnceTheFingerLeavesTheEdgeForTheMiddleOfThePad() {
+        // The finger is moving the pointer now, so the slide ends and the cursor is given back.
+        for edge in Edge.allCases {
+            var sim = Sim()
+            let start = sim.beginSlide(edge)
+            let landX = edge == .right ? 0.98 : 0.02
+            let inward: Double = edge == .right ? -1 : 1
+            #expect(sim.touch(landX + inward * mmX(19.9), start) == [])
+            #expect(sim.recognizer.isSliding)
+            #expect(sim.touch(landX + inward * mmX(20.1), start) == [.slideEnded(edge)])
+            #expect(!sim.recognizer.isSliding)
+            // Nothing more from this finger, wherever it goes, including back to the edge.
+            #expect(sim.glide(from: (landX + inward * mmX(20.1), start), to: (landX, 0.9), frames: 20) == [])
+            #expect(sim.lift() == [])
+            // The next touch is a fresh landing.
+            #expect(sim.touch(landX, 0.5) == [.edgeTouchBegan(edge)])
+        }
+    }
+
+    @Test func aCandidateIsCancelledAfterSixMillimetresSidewaysHoweverFarItWentUp() {
+        // 8 mm up and 5.9 mm sideways: ratio 1.36, so not a slide, and vertical is larger, so the old rule
+        // alone would keep it a candidate for ever. Past 6 mm sideways it is a pointer move.
+        var sim = Sim()
+        #expect(sim.touch(0.98, 0.5) == [.edgeTouchBegan(.right)])
+        #expect(sim.touch(0.98 - mmX(5.9), 0.5 + mmY(8)) == [])
+        #expect(sim.touch(0.98 - mmX(6.1), 0.5 + mmY(8)) == [.edgeTouchCancelled(.right)])
+        // Bending upward afterwards starts nothing.
+        #expect(sim.glide(from: (0.98 - mmX(6.1), 0.5 + mmY(8)), to: (0.98 - mmX(6.1), 0.95), frames: 20) == [])
+        #expect(sim.lift() == [])
     }
 
     @Test func aSlideEndsWhenTheFingerLifts() {

@@ -282,10 +282,10 @@ private func expectBlockedUntilLift(_ sim: inout Sim, at position: (x: Double, y
     @Test func aReTouchOutsideEveryZoneStartsNothing() {
         var sim = Sim()
         let start = sim.beginSlide(.right)
-        sim.glide(from: (0.98, start), to: (0.5, start), frames: 10)
-        #expect(sim.frame([hover(0.5, start)]) == [.slideEnded(.right)])
-        #expect(sim.touch(0.5, start) == [])
-        #expect(sim.glide(from: (0.5, start), to: (0.5, 0.9), frames: 10) == [])
+        sim.glide(from: (0.98, start), to: (0.85, start), frames: 10)
+        #expect(sim.frame([hover(0.85, start)]) == [.slideEnded(.right)])
+        #expect(sim.touch(0.85, start) == [])
+        #expect(sim.glide(from: (0.85, start), to: (0.85, 0.9), frames: 10) == [])
     }
 
     // Timestamps going backwards.
@@ -302,9 +302,9 @@ private func expectBlockedUntilLift(_ sim: inout Sim, at position: (x: Double, y
     @Test func timeGoingBackwardsMidSlideOutsideTheStripJustEndsIt() {
         var sim = Sim()
         let start = sim.beginSlide(.right)
-        sim.glide(from: (0.98, start), to: (0.5, start), frames: 10)
-        #expect(sim.frame(at: sim.time - 0.5, [finger(0.5, start)]) == [.slideEnded(.right)])
-        expectBlockedUntilLift(&sim, at: (0.5, start))
+        sim.glide(from: (0.98, start), to: (0.85, start), frames: 10)
+        #expect(sim.frame(at: sim.time - 0.5, [finger(0.85, start)]) == [.slideEnded(.right)])
+        expectBlockedUntilLift(&sim, at: (0.85, start))
     }
 
     @Test func timeGoingBackwardsOnALiftIsNotATap() {
@@ -481,7 +481,9 @@ private func expectBlockedUntilLift(_ sim: inout Sim, at position: (x: Double, y
         // 1e300 is treated as the top of the pad: the delta is 0.4 of the height over the travel of 0.8.
         let events = sim.touch(1.02, 1e300)
         #expect(isClose(delta(events), 0.5))
-        #expect(sim.touch(-1e300, -1e300).allSatisfy { if case .slideChanged(_, let d) = $0 { return d.isFinite } else { return false } })
+        #expect(sim.touch(1.02, -1e300).allSatisfy { if case .slideChanged(_, let d) = $0 { return d.isFinite } else { return false } })
+        // An x far off the other side is the far edge of the pad: more than 20 mm away, so the slide ends.
+        #expect(sim.touch(-1e300, 0.5) == [.slideEnded(.right)])
     }
 
     @Test func travelOffThePadDoesNotCount() {

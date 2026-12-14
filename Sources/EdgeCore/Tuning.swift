@@ -14,6 +14,20 @@ enum Tuning {
     /// millimetres and also exceeds its vertical travel: the finger is heading into the pad, not along the edge.
     static let edgeCancelHorizontalMM: Double = 3.0
 
+    /// An edge candidate is also cancelled once it has travelled this many millimetres sideways, however far
+    /// it has gone vertically. Without this a diagonal pointer move (too steep to cancel, too shallow to
+    /// slide) stays a candidate indefinitely and can turn into a slide far from the edge.
+    static let edgeCancelSidewaysMM: Double = 6.0
+
+    /// A running slide ends once the finger is this many millimetres sideways from where it landed: the
+    /// finger has left the edge and is moving the pointer, so the cursor must be given back.
+    static let slideMaxSidewaysMM: Double = 20.0
+
+    /// A contact larger than this (the driver's size figure) is a palm or the side of a hand, not a
+    /// fingertip. A resting fingertip measured 0.44 on this hardware; the cutoff is set well above any
+    /// fingertip so that a firm press or a thumb still counts. Not measured against real palms.
+    static let maxFingerSize: Double = 2.0
+
     /// Unreported vertical movement, as a fraction of the pad's height, needed before `slideChanged` is emitted.
     /// Ten times the roughly 0.0002 jitter measured on a resting fingertip, so a still finger emits nothing.
     static let slideDeadband: Double = 0.002

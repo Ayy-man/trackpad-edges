@@ -268,6 +268,13 @@ public struct GestureRecognizer: Sendable {
         let pending = pendingFirstTap
         pendingFirstTap = nil
 
+        // A palm or the side of a hand is not a finger: nothing starts, and nothing can until the pad clears.
+        // (`size` may be NaN from a caller that does not fill it in; NaN compares false and counts as a finger.)
+        if finger.size > Tuning.maxFingerSize {
+            state = .blocked
+            return events
+        }
+
         var track = Track(id: finger.id, landX: finger.x, landY: finger.y, landTime: time, edge: .none, corner: .none)
 
         if let edge = config.armedEdge(x: finger.x) {
@@ -302,6 +309,11 @@ public struct GestureRecognizer: Sendable {
         var events: [GestureEvent] = []
 
         if case .sliding(let edge, let lastReportedY) = track.edge {
+            // The finger has left the edge for the middle of the pad: it is moving the pointer now.
+            if abs(finger.x - track.landX) * config.widthMM > Tuning.slideMaxSidewaysMM {
+                state = .blocked
+                return [.slideEnded(edge)]
+            }
             // Movement below the deadband stays unreported, and is not lost: `lastReportedY` only moves
             // when a delta is emitted, so the emitted deltas always add up to `lastReportedY - referenceY`.
             let unreported = finger.y - lastReportedY
@@ -312,6 +324,12 @@ public struct GestureRecognizer: Sendable {
             }
             state = .tracking(track)
             return events
+        }
+
+        // A contact that grows into a palm while it is still only a candidate was never a fingertip.
+        if finger.size > Tuning.maxFingerSize {
+            state = .blocked
+            return Self.closingEvents(for: track)
         }
 
         let horizontalMM = abs(finger.x - track.landX) * config.widthMM
@@ -333,7 +351,8 @@ public struct GestureRecognizer: Sendable {
                 events.append(.slideBegan(edge))
                 // The reference is this frame's y: the travel used up reaching the threshold is not reported.
                 track.edge = .sliding(edge, lastReportedY: finger.y)
-            } else if horizontalMM > Tuning.edgeCancelHorizontalMM, horizontalMM > verticalMM {
+            } else if horizontalMM > Tuning.edgeCancelSidewaysMM
+                        || (horizontalMM > Tuning.edgeCancelHorizontalMM && horizontalMM > verticalMM) {
                 events.append(.edgeTouchCancelled(edge))
                 track.edge = .none
             }
