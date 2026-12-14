@@ -135,10 +135,10 @@ public enum GestureEvent: Equatable, Sendable {
     case slideChanged(Edge, delta: Double)
     case slideEnded(Edge)
     /// A lone finger landed in a corner square that has an action. Clicks should be held back from now.
+    /// For a `.double` corner the first tap of the pair is silent (no events at all, so its click still
+    /// goes through); this fires when the second finger-down lands in the same corner in time.
     case cornerTouchBegan(Corner)
-    /// It was not a tap (held too long, moved too far, another finger landed), or it was the first tap of
-    /// a pair whose second tap never came. For a `.double` corner, the first tap of a pair ends with
-    /// `cornerTouchCancelled` only when the pair times out; see the recognizer's notes.
+    /// It was not a tap: held too long, moved too far, or another finger landed.
     case cornerTouchCancelled(Corner)
     /// The tap (or the second tap of a double tap) completed. Fired on the frame the finger lifts.
     case cornerTapped(Corner, action: CornerAction)
