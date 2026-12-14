@@ -566,8 +566,8 @@ private final class DiagnosticRun {
                 && DDCPacket.parseGetReply([UInt8](repeating: 0, count: 11), code: 0x10) == nil
                 && DDCPacket.parseGetReply([0x6E, 0x00], code: 0x10) == nil,
               "a damaged, refused, mismatched, empty or short answer is not believed")
-        let identity = DDCPacket.identity(fromEDID: [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x30, 0xAE, 0xB4, 0x67, 0x37, 0x4B, 0x4B, 0x4D])
-        check(identity == MonitorIdentity(vendor: 12462, product: 26548, serial: 1296780087)
+        let identity = DDCPacket.identity(fromEDID: [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x30, 0xAE, 0xB4, 0x67, 0x78, 0x56, 0x34, 0x12])
+        check(identity == MonitorIdentity(vendor: 12462, product: 26548, serial: 0x12345678)
                 && DDCPacket.identity(fromEDID: [UInt8](repeating: 0, count: 16)) == nil,
               "a monitor's maker, model and serial are read from its EDID as CoreGraphics reports them")
 
